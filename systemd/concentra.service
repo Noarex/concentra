@@ -1,6 +1,6 @@
 [Unit]
-Description=concentra odak modu kontrolu
+Description=concentra focus mode check
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/odak --kontrol
+ExecStart=/usr/bin/concentra --check

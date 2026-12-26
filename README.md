@@ -1,55 +1,55 @@
 # concentra
 
-Linux (Arch) ve MacOS için planlı odak modu. Belirlediğin saatlerde dikkat dağıtan siteleri, uygulamaları ve YouTube'u engeller. Engeller süre dolmadan kalkmaz, bilgisayarı yeniden başlatsan da geri gelir.
+A scheduled focus mode for Linux (Arch) and macOS. During the hours you set, it blocks distracting sites, apps and YouTube. The blocks don't lift until the time is up, and they come back after a restart.
 
-Concentra tamamen engellenemez değildir, sudo yetkisi ile her an kaldırılabilir.
+Concentra isn't impossible to get around: anyone with sudo can remove it at any time.
 
-Terminal komutu: `odak` (ya da `concentra`).
+The command is `concentra`. `odak` and `focus` are aliases for it.
 
-## Ne engelliyor
+## What it blocks
 
-- **Siteler:** tarayıcı politikası (Brave, Chromium, Chrome, Firefox) ve `/etc/hosts` ile.
-- **YouTube:** abonelik akışı ve **kanal izin listesi**. Odak sırasında sadece izin verilen kanalların videoları oynar, Shorts kapalıdır. Bu iş tarayıcıya politika ile zorla kurulan, kapatılamayan bir eklentiyle yapılır (Chromium tabanlı tarayıcılar).
-- **Uygulamalar:** Discord gibi uygulamalar odak sırasında kapatılır.
-- **Ağ:** istersen Tailscale trafiği ya da belirli IP adresleri (`nftables`).
-- Engel her başladığında tarayıcı kapatılır. Açık kalmış sekmeler yeniden açılınca engel sayfasına düşer.
+- **Sites:** through browser policy (Brave, Chromium, Chrome, Firefox) and `/etc/hosts`.
+- **YouTube:** the subscriptions feed, plus a **channel allowlist**. During focus, only videos from the channels you allow play, and Shorts are off. This is done by an extension that policy force-installs in the browser and that can't be turned off (Chromium-based browsers).
+- **Apps:** apps such as Discord are closed during focus.
+- **Network:** optionally, Tailscale traffic or specific IP addresses (`nftables`).
+- The browser is closed each time blocking starts. Tabs that were left open land on the block page when they reopen.
 
-## Komutlar
+## Commands
 
-| Komut | Ne yapar |
+| Command | What it does |
 |---|---|
-| `odak 2` / `odak 1.5` / `odak 45dk` | Tek seferlik odak (en fazla 24 saat) |
-| `odak hafta` | Pazartesi-Cuma otomatik odak (varsayılan 07:30-20:00) |
-| `odak full` | Her gün otomatik odak |
-| `odak gun` / `odak gun yarin` | Tek günlük program, 07:30-20:00. Saat içindeyse hemen başlar, saat geçtiyse yarına kurulur |
-| `odak full 3g` / `odak hafta yarin` | Planı ileri bir tarihte başlatır (en fazla 30 gün). Plan yokken kurulur, beklerken `odak full` hemen başlatır |
-| `odak plan kapat` | Planı bekleme süresi (varsayılan 3 gün) sonunda kapatır |
-| `odak plan ara <gün>` | Bekleme süresinden sonra planı <gün> gün duraklatır, sonra plan kendiliğinden devam eder |
-| `odak plan vazgec` | Bekleyen talebi geri alır |
-| `odak plan devam` | Duraklamayı hemen bitirir |
-| `odak mola` | 15 dk mola. Molanın süresi bitişe eklenir |
-| `odak kanal` | YouTube izin listesi |
-| `odak kanal ekle\|sil @kanal` | Listeyi değiştirir (sadece odak dışında) |
-| `odak eklenti` | YouTube eklentisinin kurulumu ve durumu (macOS) |
-| `odak durum` | Durum |
-| `odak kaldir` | concentra'yı tamamen kaldırır: engeller, tarayıcı ayarları, servis, ayarlar ve paket. Ayarlar önce ev klasörüne yedeklenir. Odak ya da plan açıkken çalışmaz |
-| `odak yardim` | Komut listesi |
+| `concentra 2` / `concentra 1.5` / `concentra 45m` | One-off focus (24 hours at most) |
+| `concentra week` | Automatic focus Monday to Friday (07:30-20:00 by default) |
+| `concentra full` | Automatic focus every day |
+| `concentra day` / `concentra day tomorrow` | A program for a single day, 07:30-20:00. Starts right away inside those hours; if they're over, it's set for tomorrow |
+| `concentra full 3d` / `concentra week tomorrow` | Starts the plan on a later date (30 days at most). Only when there is no plan; while it waits, `concentra full` starts it right away |
+| `concentra plan off` | Turns the plan off after the waiting time (3 days by default) |
+| `concentra plan pause <days>` | Pauses the plan for <days> days after the waiting time, then the plan resumes by itself |
+| `concentra plan undo` | Withdraws the pending request |
+| `concentra plan resume` | Ends the pause now |
+| `concentra break` | A 15 min break. Its length is added to the end time |
+| `concentra channel` | YouTube allowlist |
+| `concentra channel add\|remove @channel` | Changes the list (only outside focus) |
+| `concentra extension` | Setup steps and status of the YouTube extension (macOS) |
+| `concentra status` | Current status |
+| `concentra uninstall` | Removes concentra completely: blocks, settings (backed up first) and the package. Doesn't work while a focus or plan is on |
+| `concentra help` | List of commands |
 
-Planı sıkılaştırmak (hafta → full, `vazgec`, `devam`) anında uygulanır. Gevşetmek (kapat, ara, full → hafta) bekleme süresi gerektirir.
+Tightening the plan (week → full, `undo`, `resume`) applies at once. Loosening it (off, pause, full → week) takes the waiting time.
 
-## Ayarlar
+## Settings
 
-`/etc/concentra.conf`: plan saatleri, mola süresi, bekleme süresi, engellenen siteler ve uygulamalar, ağ engelleri. Kendi eklemelerini `/etc/concentra.d/*.conf` dosyalarına da yazabilirsin. Örnek:
+`/etc/concentra.conf`: plan hours, break length, waiting time, blocked sites and apps, network blocks. You can also put your own additions in `/etc/concentra.d/*.conf`. Example:
 
 ```bash
-# /etc/concentra.d/benim.conf
-TAILSCALE_ENGELLE=evet
-UYGULAMALAR+=(moonlight)
+# /etc/concentra.d/mine.conf
+BLOCK_TAILSCALE=yes
+APPS+=(moonlight)
 ```
 
-Durum bilgisi `/var/lib/concentra` klasöründe tutulur.
+The state is kept in `/var/lib/concentra`.
 
-## Kurulum
+## Install
 
 **Arch Linux:**
 ```
@@ -61,12 +61,20 @@ git clone https://github.com/Noarex/concentra.git && cd concentra/aur && makepkg
 brew tap noarex/concentra https://github.com/Noarex/concentra
 brew trust noarex/concentra
 brew install concentra
-sudo odak --kur
+sudo concentra --setup
 ```
-macOS'ta siteler `/etc/hosts`, ağ engelleri `pf`, 30 saniyelik kontrol launchd ile yapılır.
+On macOS, sites are blocked through `/etc/hosts`, the network through `pf`, and the 30-second check runs on launchd.
 
-`sudo odak --kur` iki şey ister, ikisi de bir kerelik:
-- **Brave ayar profili:** gizli pencereyi, Tor penceresini ve misafir modunu kapatır. macOS'ta bunlar profil sabit olduğu için her zaman kapalı kalır, odak dışında da (Linux'ta sadece odak sırasında kapalı). System Settings → General → Device Management'tan onaylanır.
-- **YouTube eklentisi:** macOS, MDM'e bağlı olmayan Mac'lerde Web Store dışı eklentiyi zorla kurdurmuyor. Bu yüzden eklenti Brave'e elle "Load unpacked" ile yüklenir (`odak eklenti` adımları gösterir). Odak sırasında eklenti her Brave profilinde yüklü ve açık değilse Brave kapatılır.
+`sudo concentra --setup` asks for two things, each only once:
+- **Brave settings profile:** turns off private windows, Tor windows and guest mode. On macOS a profile is fixed, so these stay off all the time, outside focus too (on Linux they are only off during focus). Approve it in System Settings → General → Device Management.
+- **YouTube extension:** on Macs that aren't managed by MDM, macOS doesn't allow force-installing an extension from outside the Web Store. So it is loaded into Brave by hand with "Load unpacked" (`concentra extension` shows the steps). During focus, Brave is closed if the extension isn't loaded and enabled in every Brave profile.
 
-Güncelleme: `brew update && brew upgrade concentra` (macOS), `git pull` sonrası `makepkg -si` (Arch).
+Update: `brew update && brew upgrade concentra` (macOS), `git pull` followed by `makepkg -si` (Arch).
+
+## Coming from 1.x
+
+Up to 1.7, the command was `odak` and everything was in Turkish. After updating:
+- `odak` still works, and so do the old commands (`odak hafta`, `odak mola`, `odak 45dk`, ...).
+- Old setting names (`SITELER`, `UYGULAMALAR`, ...) still work in your `.conf` files.
+- A running focus, plan, break or pending request carries on where it was.
+- On macOS, run `sudo concentra --setup` once and press the reload button of the extension in `brave://extensions` (or restart Brave).

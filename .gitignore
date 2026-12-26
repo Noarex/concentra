@@ -1,4 +1,4 @@
-# Eklenti imza anahtari ASLA repoya girmemeli
+# The extension's signing key must NEVER get into the repo
 *.pem
 *.crx
 src/

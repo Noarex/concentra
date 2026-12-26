@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Makes a new release: ./release 2.0.1 ["release note"]
+# The note goes into notes/<version>.md (if that file is already there, it is used).
+# 1) updates VERSION in concentra and commits
+# 2) pins the Homebrew formula and the PKGBUILD to that commit, commits
+# 3) pushes to GitHub
+# 4) GitHub Actions opens the GitHub release by itself
+# Works on Linux and macOS (uses perl instead of sed).
+set -euo pipefail
+
+new="${1:-}"
+if ! [[ "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "usage: ./release 1.2.3 [\"release note\"]" >&2; exit 1
+fi
+
+cd "$(dirname "$0")"
+
+# no uncommitted changes, except a notes/<version>.md prepared in advance
+if [ -n "$(git status --porcelain -- . ":(exclude)notes/$new.md")" ]; then
+  echo "There are uncommitted changes. Commit them first:" >&2
+  git status --short -- . ":(exclude)notes/$new.md" >&2
+  exit 1
+fi
+
+old=$(sed -n 's/^VERSION="\(.*\)"$/\1/p' concentra)
+if [ "$old" = "$new" ]; then
+  echo "The version is already $new." >&2; exit 1
+fi
+
+git pull --ff-only
+
+# 1) code commit (with the release note)
+perl -pi -e "s/^VERSION=\".*\"\$/VERSION=\"$new\"/" concentra
+mkdir -p notes
+if [ -n "${2:-}" ]; then printf '%s\n' "$2" > "notes/$new.md"; fi
+[ -f "notes/$new.md" ] || echo "Warning: no notes/$new.md, GitHub will write the release note." >&2
+git add concentra notes
+git commit -qm "$new"
+code=$(git rev-parse HEAD)
+
+# 2) pin the packages to this commit
+perl -pi -e "s/revision: \"[0-9a-f]{40}\"/revision: \"$code\"/; s/^(\s*version) \".*\"/\$1 \"$new\"/" Formula/concentra.rb
+perl -pi -e "s/^pkgver=.*/pkgver=$new/; s/^pkgrel=.*/pkgrel=1/; s/^_commit=[0-9a-f]{40}/_commit=$code/" aur/PKGBUILD
+perl -pi -e "s/^(\tpkgver = ).*/\${1}$new/; s/^(\tpkgrel = ).*/\${1}1/; s/#commit=[0-9a-f]{40}/#commit=$code/" aur/.SRCINFO
+git commit -qam "Formula and PKGBUILD: $new"
+
+# 3) push
+git push
+
+# 4) GitHub release: opened by GitHub Actions (.github/workflows/release.yml)
+
+echo
+echo "concentra $old -> $new is out (code: ${code:0:7})"
+echo "  macOS:  brew update && brew upgrade concentra"
+echo "  Arch:   git -C ~/concentra pull && cd ~/concentra/aur && makepkg -si"

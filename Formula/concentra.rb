@@ -1,5 +1,5 @@
 class Concentra < Formula
-  desc "Planli odak modu: siteleri ve uygulamalari belirli saatlerde engeller"
+  desc "Scheduled focus mode that blocks sites and apps during set hours"
   homepage "https://github.com/Noarex/concentra"
   url "https://github.com/Noarex/concentra.git",
       revision: "b6e57f7f610fefae0b7f1e2bb29896a12b2ee1f4"
@@ -13,28 +13,29 @@ class Concentra < Formula
   depends_on :macos
 
   def install
-    # macOS'un bash 3.2'si yerine Homebrew bash'i kullan
-    inreplace "odak", %r{\A#!/usr/bin/env bash}, "#!#{Formula["bash"].opt_bin}/bash"
-    bin.install "odak"
-    bin.install_symlink "odak" => "concentra"
-    pkgshare.install "concentra.conf", "eklenti"
+    # use Homebrew's bash instead of macOS's bash 3.2
+    inreplace "concentra", %r{\A#!/usr/bin/env bash}, "#!#{Formula["bash"].opt_bin}/bash"
+    bin.install "concentra"
+    bin.install_symlink "concentra" => "odak"
+    bin.install_symlink "concentra" => "focus"
+    pkgshare.install "concentra.conf", "extension"
     doc.install "README.md"
   end
 
   def caveats
     <<~EOS
-      Kurulumdan (ve her guncellemeden) sonra bir kez calistir:
-        sudo odak --kur
-      Bu komut /etc/concentra.conf dosyasini ve 30 saniyelik kontrol servisini kurar,
-      Brave ayar profilini acar ve YouTube eklentisinin kurulumunu anlatir
-      (sonradan tekrar gormek icin: odak eklenti).
+      After installing (and after every update), run this once:
+        sudo concentra --setup
+      It installs /etc/concentra.conf and the 30-second check service, opens the
+      Brave settings profile and explains how to set up the YouTube extension
+      (to see that again later: concentra extension).
 
-      Kaldirmak icin (engelleri, ayarlari ve bu paketi kaldirir):
-        sudo odak kaldir
+      To uninstall (removes the blocks, the settings and this package):
+        sudo concentra uninstall
     EOS
   end
 
   test do
-    assert_match "concentra", shell_output("#{bin}/odak surum")
+    assert_match "concentra", shell_output("#{bin}/concentra version")
   end
 end

@@ -1,12 +1,11 @@
-# odak icindeki SURUM her degistiginde o surum icin GitHub release acar.
-# Eksik kalmis eski surumleri de (eskiden yeniye) tamamlar.
-# Release notu notlar/<surum>.md dosyasindan gelir (yoksa GitHub kendisi olusturur);
-# dosya degisirse mevcut release'in notu da guncellenir.
+# Opens a GitHub release for the version whenever VERSION in concentra changes.
+# The release note comes from notes/<version>.md (if it is missing, GitHub writes one);
+# if a note file changes, the note of the existing release is updated too.
 name: release
 on:
   push:
     branches: [main]
-    paths: [odak, 'notlar/**', .github/workflows/release.yml]
+    paths: [concentra, 'notes/**', .github/workflows/release.yml]
   workflow_dispatch:
 permissions:
   contents: write
@@ -17,29 +16,32 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Eksik release'leri ac
+      - name: Open missing releases, update notes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          guncel=$(sed -n 's/^SURUM="\(.*\)"$/\1/p' odak)
-          onceki=""
-          for c in $(git log --reverse --format=%H -G '^SURUM=' -- odak); do
-            s=$(git show "$c:odak" | sed -n 's/^SURUM="\(.*\)"$/\1/p')
-            [ -n "$s" ] && [ "$s" != "$onceki" ] || continue
-            onceki="$s"
-            not="notlar/$s.md"
-            if gh release view "v$s" >/dev/null 2>&1; then
-              if [ -f "$not" ] && [ "$(gh release view "v$s" --json body -q .body)" != "$(cat "$not")" ]; then
-                gh release edit "v$s" --notes-file "$not"; echo "v$s notu guncellendi"
-              fi
-              continue
-            fi
-            if [ -f "$not" ]; then notlar=(--notes-file "$not"); else notlar=(--generate-notes); fi
-            if git rev-parse -q --verify "refs/tags/v$s" >/dev/null; then
-              gh release create "v$s" --verify-tag --title "concentra $s" "${notlar[@]}" --latest=false
+          current=$(sed -n 's/^VERSION="\(.*\)"$/\1/p' concentra)
+          previous=""
+          for c in $(git log --reverse --format=%H -G '^VERSION=' -- concentra); do
+            v=$(git show "$c:concentra" 2>/dev/null | sed -n 's/^VERSION="\(.*\)"$/\1/p')
+            [ -n "$v" ] && [ "$v" != "$previous" ] || continue
+            previous="$v"
+            gh release view "v$v" >/dev/null 2>&1 && continue
+            note="notes/$v.md"
+            if [ -f "$note" ]; then notes=(--notes-file "$note"); else notes=(--generate-notes); fi
+            if git rev-parse -q --verify "refs/tags/v$v" >/dev/null; then
+              gh release create "v$v" --verify-tag --title "concentra $v" "${notes[@]}" --latest=false
             else
-              gh release create "v$s" --target "$c" --title "concentra $s" "${notlar[@]}" --latest=false
+              gh release create "v$v" --target "$c" --title "concentra $v" "${notes[@]}" --latest=false
             fi
           done
-          # "Latest" etiketi hep guncel surumde olsun
-          gh release edit "v$guncel" --latest
+          # every note file, older versions included
+          for note in notes/*.md; do
+            v=$(basename "$note" .md)
+            gh release view "v$v" >/dev/null 2>&1 || continue
+            if [ "$(gh release view "v$v" --json body -q .body)" != "$(cat "$note")" ]; then
+              gh release edit "v$v" --notes-file "$note"; echo "note of v$v updated"
+            fi
+          done
+          # the "Latest" label always goes to the current version
+          gh release edit "v$current" --latest

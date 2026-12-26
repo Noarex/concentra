@@ -1,23 +1,23 @@
 post_install() {
   systemctl daemon-reload
-  /usr/bin/odak --kur
-  echo ">> concentra kuruldu. Komutlar: odak yardim"
-  echo ">> Ayarlar: /etc/concentra.conf (kendi eklemelerin icin /etc/concentra.d/*.conf)"
-  echo ">> YouTube eklentisi icin tarayiciyi kapatip ac."
+  /usr/bin/concentra --setup
+  echo ">> concentra is installed. Commands: concentra help (aliases: odak, focus)"
+  echo ">> Settings: /etc/concentra.conf (your own additions: /etc/concentra.d/*.conf)"
+  echo ">> Restart the browser to get the YouTube extension."
 }
 
 post_upgrade() {
   systemctl daemon-reload
-  /usr/bin/odak --kur
+  /usr/bin/concentra --setup
 }
 
 pre_remove() {
-  /usr/bin/odak --kaldir || true
+  /usr/bin/concentra --remove || true
 }
 
 post_remove() {
   systemctl daemon-reload
-  echo ">> Ayarlar ve durum yerinde kaldi. Silmek icin:"
+  echo ">> The settings and the state were left in place. To delete them:"
   echo ">>   sudo rm -rf /var/lib/concentra /etc/concentra.d /etc/concentra.conf.pacsave"
-  echo ">> (Her seyi tek seferde kaldirmak icin bir dahakine: sudo odak kaldir)"
+  echo ">> (To remove everything in one go next time: sudo concentra uninstall)"
 }

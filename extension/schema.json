@@ -1,22 +1,22 @@
 {
   "type": "object",
   "properties": {
-    "aktif": {
+    "active": {
       "type": "boolean"
     },
-    "kanallar": {
+    "channels": {
       "type": "array",
       "items": {
         "type": "string"
       }
     },
-    "siteler": {
+    "sites": {
       "type": "array",
       "items": {
         "type": "string"
       }
     },
-    "abonelik": {
+    "subscriptions": {
       "type": "boolean"
     }
   }

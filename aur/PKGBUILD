@@ -2,31 +2,32 @@
 pkgname=concentra
 pkgver=1.7.1
 pkgrel=1
-pkgdesc="Planli odak modu: siteleri, uygulamalari ve YouTube'u (kanal izin listesiyle) engeller"
+pkgdesc="Scheduled focus mode: blocks sites, apps and YouTube (with a channel allowlist)"
 arch=('any')
 url="https://github.com/Noarex/concentra"
 license=('MIT')
 depends=('bash' 'sudo' 'nftables' 'e2fsprogs' 'procps-ng' 'gawk' 'sed' 'grep' 'coreutils' 'systemd')
 makedepends=('git')
-optdepends=('brave-bin: YouTube kanal izin listesi eklentisi'
-            'chromium: YouTube kanal izin listesi eklentisi'
-            'firefox: site engelleri (YouTube eklentisi yok)')
+optdepends=('brave-bin: YouTube channel allowlist extension'
+            'chromium: YouTube channel allowlist extension'
+            'firefox: site blocks (no YouTube extension)')
 backup=('etc/concentra.conf')
 install=concentra.install
-_commit=b6e57f7f610fefae0b7f1e2bb29896a12b2ee1f4   # bu surumun kodu
+_commit=b6e57f7f610fefae0b7f1e2bb29896a12b2ee1f4   # the code of this version
 source=("$pkgname::git+https://github.com/Noarex/concentra.git#commit=$_commit")
 sha256sums=('SKIP')
 
 package() {
   cd "$srcdir/$pkgname"
-  install -Dm755 odak "$pkgdir/usr/bin/odak"
-  ln -s odak "$pkgdir/usr/bin/concentra"
+  install -Dm755 concentra "$pkgdir/usr/bin/concentra"
+  ln -s concentra "$pkgdir/usr/bin/odak"
+  ln -s concentra "$pkgdir/usr/bin/focus"
   install -Dm644 concentra.conf "$pkgdir/etc/concentra.conf"
   install -dm755 "$pkgdir/etc/concentra.d"
   install -Dm644 systemd/concentra.service "$pkgdir/usr/lib/systemd/system/concentra.service"
   install -Dm644 systemd/concentra.timer "$pkgdir/usr/lib/systemd/system/concentra.timer"
-  install -Dm644 eklenti/updates.xml "$pkgdir/usr/share/concentra/updates.xml"
-  install -Dm644 paket/odak-yt.crx "$pkgdir/usr/share/concentra/odak-yt.crx"
+  install -Dm644 extension/updates.xml "$pkgdir/usr/share/concentra/updates.xml"
+  install -Dm644 package/concentra-yt.crx "$pkgdir/usr/share/concentra/concentra-yt.crx"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

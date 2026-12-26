@@ -1,5 +1,5 @@
 pkgbase = concentra
-	pkgdesc = Planli odak modu: siteleri, uygulamalari ve YouTube'u (kanal izin listesiyle) engeller
+	pkgdesc = Scheduled focus mode: blocks sites, apps and YouTube (with a channel allowlist)
 	pkgver = 1.7.1
 	pkgrel = 1
 	url = https://github.com/Noarex/concentra
@@ -17,9 +17,9 @@ pkgbase = concentra
 	depends = grep
 	depends = coreutils
 	depends = systemd
-	optdepends = brave-bin: YouTube kanal izin listesi eklentisi
-	optdepends = chromium: YouTube kanal izin listesi eklentisi
-	optdepends = firefox: site engelleri (YouTube eklentisi yok)
+	optdepends = brave-bin: YouTube channel allowlist extension
+	optdepends = chromium: YouTube channel allowlist extension
+	optdepends = firefox: site blocks (no YouTube extension)
 	backup = etc/concentra.conf
 	source = concentra::git+https://github.com/Noarex/concentra.git#commit=b6e57f7f610fefae0b7f1e2bb29896a12b2ee1f4
 	sha256sums = SKIP

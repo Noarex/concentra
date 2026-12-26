@@ -1,0 +1,1098 @@
+#!/usr/bin/env bash
+# concentra - scheduled focus mode
+# Blocks sites, apps and YouTube (with a channel allowlist) during set hours.
+# Commands: concentra help (GitHub: https://github.com/Noarex/concentra)
+# Settings: /etc/concentra.conf and /etc/concentra.d/*.conf
+# "odak" and "focus" are aliases of this command.
+
+set -uo pipefail
+VERSION="1.7.1"
+
+SYSTEM=$(uname -s)
+mac() { [ "$SYSTEM" = Darwin ]; }
+if mac; then
+  # Homebrew's GNU tools first (so date -d, sed etc. behave as on Linux)
+  for _p in /opt/homebrew /usr/local; do
+    [ -d "$_p/opt/coreutils/libexec/gnubin" ] && PATH="$_p/opt/coreutils/libexec/gnubin:$_p/opt/gnu-sed/libexec/gnubin:$_p/bin:$PATH"
+  done
+  export PATH="$PATH:/usr/sbin:/sbin"
+fi
+
+# ---------- commands from 1.x ----------
+# Up to 1.7 the commands were Turkish. They still work and mean the same thing.
+declare -A OLD_WORDS=(
+  [hafta]=week [gun]=day [yarin]=tomorrow [mola]=break [durum]=status [kaldir]=uninstall
+  [yardim]=help [surum]=version [eklenti]=extension [kanal]=channel [ekle]=add [sil]=remove
+  [kapat]=off [ara]=pause [vazgec]=undo [devam]=resume
+  [--kontrol]=--check [--kur]=--setup [--kaldir]=--remove
+)
+_args=()
+for _a in "$@"; do [ -n "$_a" ] && _a="${OLD_WORDS[$_a]:-$_a}"; _args+=("$_a"); done
+set -- "${_args[@]}"
+
+# ---------- default settings (/etc/concentra.conf overrides these) ----------
+PLAN_START="07:30"
+PLAN_END="20:00"
+WEEK_DAYS="1 2 3 4 5"      # 1=Monday ... 7=Sunday
+FULL_DAYS="1 2 3 4 5 6 7"
+BREAK_MIN=15
+WAIT_DAYS=3
+PAUSE_MAX_DAYS=14
+
+SITES=(twitch.tv kick.com x.com twitter.com instagram.com discord.com discord.gg discordapp.com tiktok.com)
+HOST_NAMES=(twitch.tv www.twitch.tv m.twitch.tv kick.com www.kick.com x.com www.x.com
+            twitter.com www.twitter.com mobile.twitter.com instagram.com www.instagram.com
+            discord.com www.discord.com ptb.discord.com canary.discord.com gateway.discord.gg
+            discord.gg discordapp.com cdn.discordapp.com media.discordapp.net
+            tiktok.com www.tiktok.com m.tiktok.com vm.tiktok.com vt.tiktok.com)
+BLOCK_YT_SUBSCRIPTIONS=yes
+APPS=(Discord DiscordPTB DiscordCanary discord vesktop legcord webcord TikTok)
+BROWSERS=(brave chromium chrome firefox "Brave Browser" "Google Chrome" Safari)
+BLOCK_TAILSCALE=no
+BLOCKED_IPS=()
+DEFAULT_CHANNELS=(@ProfessorLeonard @TheOrganicChemistryTutor @3blue1brown @DrTrefor
+                  @kristakingmath @patrickjmt @khanacademy @mitocw)
+
+# Setting names from 1.x are references to the new ones, so old .conf files keep working
+declare -n PLAN_BAS=PLAN_START PLAN_BIT=PLAN_END HAFTA_GUNLER=WEEK_DAYS FULL_GUNLER=FULL_DAYS \
+  MOLA_DK=BREAK_MIN BEKLEME_GUN=WAIT_DAYS ARA_MAX_GUN=PAUSE_MAX_DAYS SITELER=SITES \
+  HOSTS_ADLAR=HOST_NAMES YT_ABONELIK_ENGELLE=BLOCK_YT_SUBSCRIPTIONS UYGULAMALAR=APPS \
+  TARAYICILAR=BROWSERS TAILSCALE_ENGELLE=BLOCK_TAILSCALE ENGELLI_IPLER=BLOCKED_IPS \
+  VARSAYILAN_KANALLAR=DEFAULT_CHANNELS
+
+CONF=/etc/concentra.conf
+CONF_DIR=/etc/concentra.d
+# shellcheck disable=SC1090
+read_conf() {
+  local c
+  [ -f "$CONF" ] && . "$CONF"
+  for c in "$CONF_DIR"/*.conf; do [ -f "$c" ] && . "$c"; done
+  return 0
+}
+read_conf
+
+# Read-only commands don't need root, the rest restart themselves with sudo
+case "${1:-}" in
+  ""|status|help|-h|--help|version|--version|extension) ;;
+  channel) [ -n "${2:-}" ] && [ "$EUID" -ne 0 ] && exec sudo "$0" "$@" ;;
+  *) [ "$EUID" -eq 0 ] || exec sudo "$0" "$@" ;;
+esac
+
+# ---------- fixed paths ----------
+if mac; then DIR=/var/db/concentra; else DIR=/var/lib/concentra; fi
+END_FILE="$DIR/end"                  # end of the one-off focus (epoch)
+BREAK_FILE="$DIR/break"              # end of the break (epoch)
+PLAN_FILE="$DIR/plan"                # "week" or "full"
+REQUEST_FILE="$DIR/request"          # pending request: "<off|pause|week> <effective epoch> [days]"
+PAUSE_FILE="$DIR/pause"              # end of the plan pause (epoch)
+PLAN_START_FILE="$DIR/plan-start"    # start of a plan set for a later date (epoch)
+DAY_FILE="$DIR/day"                  # single-day program: "<start epoch> <end epoch>"
+CHANNELS_FILE="$DIR/channels"
+BLOCKING_MARK="$DIR/blocking"
+FIREFOX_MARK="$DIR/firefox-written"
+FORMAT_FILE="$DIR/format"            # layout of this folder; missing = 1.x
+FORMAT=2
+BREAK_SEC=$(( BREAK_MIN * 60 ))
+TIMER=concentra.timer
+
+YT_PATH="youtube.com/feed/subscriptions"
+HOSTS=/etc/hosts
+CHROMIUM_DIRS=(/etc/chromium/policies/managed /etc/brave/policies/managed /etc/opt/chrome/policies/managed)
+mac && CHROMIUM_DIRS=()   # on macOS policies come from a configuration profile (below)
+FIREFOX_DIR=/etc/firefox/policies
+FIREFOX_FILE="$FIREFOX_DIR/policies.json"
+FIREFOX_BACKUP="$FIREFOX_FILE.concentra-backup"
+
+# YouTube channel allowlist extension (force-installed by policy, can't be turned off)
+EXT_ID="mfekpjflnlikpeejlfcilhhdeonchfgh"
+EXT_DIR=/usr/share/concentra
+
+# macOS
+# The extension is loaded into Brave by hand as "unpacked" (force-installing an extension from
+# outside the Web Store needs MDM). It reads its state from state.json; if it isn't loaded and
+# enabled during focus, Brave is closed.
+MAC_EXT="$DIR/extension"
+[ -d "$DIR/eklenti" ] && MAC_EXT="$DIR/eklenti"   # Brave already loads it from here (installed with 1.x)
+MAC_EXT_SOURCE="$(dirname "$(readlink -f "$0")")/../share/concentra/extension"
+BRAVE_PROCESS="Brave Browser"
+PROFILE_ID="com.noarex.concentra.brave"
+PROFILE_FILE="$DIR/concentra-brave.mobileconfig"
+PF_ANCHOR="com.apple/concentra"
+LAUNCHD_LABEL="com.noarex.concentra"
+LAUNCHD_PLIST="/Library/LaunchDaemons/$LAUNCHD_LABEL.plist"
+
+# ---------- helpers ----------
+if mac; then
+  lock()   { chflags schg "$1" 2>/dev/null || true; }
+  unlock() { [ -e "$1" ] && chflags noschg "$1" 2>/dev/null || true; }
+else
+  lock()   { chattr +i "$1" 2>/dev/null || true; }
+  unlock() { [ -e "$1" ] && chattr -i "$1" 2>/dev/null || true; }
+fi
+save()        { mkdir -p "$DIR"; unlock "$2"; echo "$1" > "$2"; lock "$2"; }
+delete_file() { unlock "$1"; rm -f "$1"; }
+fmt_time()    { date -d @"$1" '+%H:%M'; }
+fmt_day()     { LC_ALL=C date -d @"$1" '+%A %-d %B'; }        # Monday 2 November
+fmt_date()    { LC_ALL=C date -d @"$1" '+%-d %B %H:%M'; }     # 4 November 14:42
+now()         { date +%s; }
+confirm()     { local c; read -r -p "Are you sure? (type yes): " c; case "$c" in yes|evet) ;; *) echo "Cancelled."; exit 0 ;; esac; }
+is_yes()      { case "${1,,}" in yes|true|1|evet) return 0;; *) return 1;; esac; }
+
+extra_file() { echo "$DIR/extra-$(date +%F)"; }   # total of today's breaks
+plan_mode()  { [ -f "$PLAN_FILE" ] && cat "$PLAN_FILE" || echo ""; }
+plan_days()  { case "$1" in week) echo "$WEEK_DAYS";; full) echo "$FULL_DAYS";; esac; }
+day_names() {
+  local g names=(x Mon Tue Wed Thu Fri Sat Sun) out=""
+  for g in $1; do [[ "$g" =~ ^[1-7]$ ]] && out+="${names[$g]} "; done
+  echo "${out% }"
+}
+plan_name()  { echo "$1 ($(day_names "$(plan_days "$1")"))"; }
+
+plan_end_today() {
+  local b extra=0
+  b=$(date -d "today $PLAN_END" +%s)
+  [ -f "$(extra_file)" ] && extra=$(cat "$(extra_file)")
+  echo $(( b + extra ))
+}
+
+paused()       { [ -f "$PAUSE_FILE" ] && [ "$(now)" -lt "$(cat "$PAUSE_FILE")" ]; }
+plan_waiting() { [ -f "$PLAN_START_FILE" ] && [ "$(now)" -lt "$(cat "$PLAN_START_FILE")" ]; }
+# A plan set for a later date can't be turned off, paused or loosened before it starts
+no_loosening_before_start() {
+  plan_waiting || return 0
+  echo "The plan starts on $(fmt_day "$(cat "$PLAN_START_FILE")"). It can't be turned off, paused or loosened before it starts."
+  exit 1
+}
+oneoff_active() { [ -f "$END_FILE" ] && [ "$(now)" -lt "$(cat "$END_FILE")" ]; }
+on_break()      { [ -f "$BREAK_FILE" ] && [ "$(now)" -lt "$(cat "$BREAK_FILE")" ]; }
+
+plan_active() {
+  local mode n
+  mode=$(plan_mode); [ -n "$mode" ] || return 1
+  plan_waiting && return 1
+  paused && return 1
+  [[ " $(plan_days "$mode") " == *" $(date +%u) "* ]] || return 1
+  n=$(now)
+  [ "$n" -ge "$(date -d "today $PLAN_START" +%s)" ] && [ "$n" -lt "$(plan_end_today)" ]
+}
+day_active()  { local b e; [ -f "$DAY_FILE" ] && read -r b e < "$DAY_FILE" && [ "$(now)" -ge "$b" ] && [ "$(now)" -lt "$e" ]; }
+day_waiting() { local b e; [ -f "$DAY_FILE" ] && read -r b e < "$DAY_FILE" && [ "$(now)" -lt "$b" ]; }
+active() { oneoff_active || plan_active || day_active; }
+
+block_list() {
+  printf '  - %s\n' "${SITES[@]}"
+  mac && echo "  - (macOS: sites are blocked through /etc/hosts)"
+  is_yes "$BLOCK_YT_SUBSCRIPTIONS" && echo "  - $YT_PATH"
+  ! mac && echo "  - Private windows and Tor windows"
+  if [ -f "$EXT_DIR/concentra-yt.crx" ] || mac; then echo "  - YouTube: channels outside the allowlist, and Shorts"; fi
+  mac && echo "  - Brave is closed if the YouTube extension isn't loaded and enabled"
+  is_yes "$BLOCK_TAILSCALE" && echo "  - All connections over Tailscale"
+  [ "${#BLOCKED_IPS[@]}" -gt 0 ] && echo "  - Connections to these addresses: ${BLOCKED_IPS[*]}"
+  [ "${#APPS[@]}" -gt 0 ] && echo "  - Apps that get closed: ${APPS[*]}"
+  return 0
+}
+
+# ---------- moving from 1.x ----------
+# 1.x kept its state under Turkish names. Everything is renamed in place, so focus, plans, breaks
+# and pending requests carry on exactly where they were.
+rename_locked() { [ -e "$1" ] || return 0; unlock "$1"; unlock "$2"; mv -f "$1" "$2"; lock "$2"; }
+
+migrate() {   # returns 0 if something from 1.x was moved
+  local pair f kind at days d tmp moved=1
+  [ "$(cat "$FORMAT_FILE" 2>/dev/null)" = "$FORMAT" ] && return 1
+  mkdir -p "$DIR"
+  for f in bitis mola talep ara gun kanallar plan; do [ -e "$DIR/$f" ] && moved=0; done
+  for pair in bitis:end mola:break talep:request ara:pause plan-baslangic:plan-start gun:day kanallar:channels; do
+    rename_locked "$DIR/${pair%%:*}" "$DIR/${pair#*:}"
+  done
+  for f in "$DIR"/ek-*; do rename_locked "$f" "$DIR/extra-${f##*/ek-}"; done
+  for pair in engel-acik:blocking firefox-yazildi:firefox-written concentra.conf.dagitim:concentra.conf.dist; do
+    [ -e "$DIR/${pair%%:*}" ] && mv -f "$DIR/${pair%%:*}" "$DIR/${pair#*:}"
+  done
+  [ "$(plan_mode)" = hafta ] && save week "$PLAN_FILE"
+  if [ -f "$REQUEST_FILE" ]; then
+    read -r kind at days < "$REQUEST_FILE"
+    case "$kind" in kapat) kind=off ;; ara) kind=pause ;; hafta) kind=week ;; esac
+    save "$kind $at ${days:-}" "$REQUEST_FILE"
+  fi
+  if grep -q '^# odak kanal' "$CHANNELS_FILE" 2>/dev/null; then
+    unlock "$CHANNELS_FILE"
+    sed -i 's|^# odak kanal.*|# edit with: concentra channel add/remove|' "$CHANNELS_FILE"
+    lock "$CHANNELS_FILE"
+  fi
+  # what 1.x wrote outside its own folder
+  for d in "${CHROMIUM_DIRS[@]}"; do
+    rename_locked "$d/odak.json" "$d/concentra.json"
+    rename_locked "$d/odak-eklenti.json" "$d/concentra-extension.json"
+  done
+  [ -f "$FIREFOX_FILE.odak-yedek" ] && mv -f "$FIREFOX_FILE.odak-yedek" "$FIREFOX_BACKUP"
+  if grep -q '^# odak-basla' "$HOSTS" 2>/dev/null; then
+    tmp=$(mktemp)
+    sed 's/^# odak-basla/# concentra-start/; s/^# odak-bitis/# concentra-end/' "$HOSTS" > "$tmp" && cat "$tmp" > "$HOSTS"
+    rm -f "$tmp"
+  fi
+  mac || nft delete table inet odak 2>/dev/null || true
+  echo "$FORMAT" > "$FORMAT_FILE"
+  [ "$moved" -eq 0 ] && logger "concentra: state from 1.x carried over"
+  return "$moved"
+}
+
+# ---------- YouTube extension ----------
+channel_list() {
+  if [ -f "$CHANNELS_FILE" ]; then grep -v '^[[:space:]]*#' "$CHANNELS_FILE" | grep -v '^[[:space:]]*$'
+  else printf '%s\n' "${DEFAULT_CHANNELS[@]}"; fi
+}
+
+# Domains the extension blocks inside the browser (subdomains included):
+# sites + hosts list + known content servers (streams, images etc.)
+block_domains() {
+  local a
+  for a in "${SITES[@]}" "${HOST_NAMES[@]}"; do
+    [[ "$a" == */* ]] && continue
+    a="${a,,}"; a="${a#www.}"; a="${a#m.}"; a="${a#mobile.}"
+    echo "$a"
+    case "$a" in
+      twitch.tv)    echo ttvnw.net; echo jtvnw.net ;;
+      x.com|twitter.com) echo twimg.com ;;
+      instagram.com) echo cdninstagram.com ;;
+      tiktok.com)   echo tiktokcdn.com; echo tiktokv.com ;;
+      discord.com)  echo discordapp.net ;;
+    esac
+  done | sort -u
+}
+
+write_if_changed() {   # $1=file $2=content
+  [ -f "$1" ] && [ "$(cat "$1")" = "$2" ] && return 0
+  echo "$2" > "$1.new" && chmod 644 "$1.new" && mv -f "$1.new" "$1"
+}
+
+# active=true: only allowed channels play; false: the extension waits. The file always stays in
+# place, otherwise the browser removes the extension. Nothing is written if the content is the same.
+# The old key names (aktif, kanallar, siteler, abonelik) are for extension 1.4: the browser keeps
+# running it for a while after the update.
+ext_write() {
+  local state="$1" kl="" sl="" k d f content sub=false
+  while IFS= read -r k; do kl+="\"$k\","; done < <(channel_list)
+  while IFS= read -r k; do [ -n "$k" ] && sl+="\"$k\","; done < <(block_domains)
+  kl="[${kl%,}]"; sl="[${sl%,}]"
+  if mac; then
+    [ -f "$MAC_EXT/manifest.json" ] || return 0
+    is_yes "$BLOCK_YT_SUBSCRIPTIONS" && sub=true
+    write_if_changed "$MAC_EXT/state.json" \
+      "$(printf '{ "active": %s, "subscriptions": %s, "channels": %s, "sites": %s }' "$state" "$sub" "$kl" "$sl")"
+    [ -f "$MAC_EXT/durum.json" ] && write_if_changed "$MAC_EXT/durum.json" \
+      "$(printf '{ "aktif": %s, "abonelik": %s, "kanallar": %s, "siteler": %s }' "$state" "$sub" "$kl" "$sl")"
+    return 0
+  fi
+  [ -f "$EXT_DIR/concentra-yt.crx" ] || return 0
+  content=$(printf '{ "ExtensionInstallForcelist": ["%s;file://%s/updates.xml"], "3rdparty": { "extensions": { "%s": { "active": %s, "channels": %s, "sites": %s, "aktif": %s, "kanallar": %s, "siteler": %s } } } }' \
+    "$EXT_ID" "$EXT_DIR" "$EXT_ID" "$state" "$kl" "$sl" "$state" "$kl" "$sl")
+  for d in "${CHROMIUM_DIRS[@]}"; do
+    mkdir -p "$d"; f="$d/concentra-extension.json"
+    [ -f "$f" ] && [ "$(cat "$f")" = "$content" ] && continue
+    unlock "$f"; echo "$content" > "$f"; lock "$f"
+  done
+}
+
+channel() {
+  local action="${1:-}" k="${2:-}"
+  if [ -z "$action" ]; then echo "YouTube allowlist:"; channel_list | sed 's/^/  /'; return; fi
+  [ "$action" = add ] || [ "$action" = remove ] || { echo "Usage: concentra channel | concentra channel add @channel | concentra channel remove @channel"; exit 1; }
+  if active; then echo "The allowlist can't be changed during focus (breaks included)."; exit 1; fi
+  k=$(echo "$k" | sed -E 's#^https?://(www\.|m\.)?youtube\.com/##; s#[/?].*$##')
+  [[ "$k" =~ ^@[A-Za-z0-9._-]{3,30}$ ]] || { echo "Write the channel as @name (example: concentra channel add @3blue1brown)."; exit 1; }
+  prepare_channels
+  unlock "$CHANNELS_FILE"
+  if [ "$action" = add ]; then
+    if grep -qixF "$k" "$CHANNELS_FILE"; then echo "Already on the list: $k"; else echo "$k" >> "$CHANNELS_FILE"; echo "Added: $k"; fi
+  else
+    if grep -qixF "$k" "$CHANNELS_FILE"; then grep -vixF "$k" "$CHANNELS_FILE" > "$CHANNELS_FILE.new"; mv -f "$CHANNELS_FILE.new" "$CHANNELS_FILE"; echo "Removed: $k"
+    else echo "Not on the list: $k"; fi
+  fi
+  lock "$CHANNELS_FILE"
+  ext_write false
+}
+
+prepare_channels() {
+  mkdir -p "$DIR"
+  [ -f "$CHANNELS_FILE" ] && return
+  { echo "# edit with: concentra channel add/remove"; printf '%s\n' "${DEFAULT_CHANNELS[@]}"; } > "$CHANNELS_FILE"
+  lock "$CHANNELS_FILE"
+}
+
+# ---------- macOS: extension, Brave guard, profile ----------
+# Copies the packaged extension to $MAC_EXT (only if it changed). Brave reads that folder.
+mac_ext_copy() {
+  local f changed=""
+  [ -d "$MAC_EXT_SOURCE" ] || return 0
+  mkdir -p "$MAC_EXT"
+  for f in "$MAC_EXT_SOURCE"/*; do
+    [ -f "$f" ] || continue
+    cmp -s "$f" "$MAC_EXT/$(basename "$f")" && continue
+    cp -f "$f" "$MAC_EXT/"; changed=1
+  done
+  chmod 755 "$DIR" "$MAC_EXT"; chmod 644 "$MAC_EXT"/*
+  [ -n "$changed" ] && logger "concentra: extension files updated"
+  return 0
+}
+
+# An /etc/concentra.conf the user never changed is replaced by the packaged one
+# (as pacman does on Linux). A changed file is left alone.
+CONF_DIST="$DIR/concentra.conf.dist"   # copy of the last default file installed
+OLD_DEFAULTS=(09148ba7194a41aed27c57d8173e85672a47630a31b21ec7a1f0051ff3057ea4
+              6abe2118dcc16324d9f1b849a39fdecc0fb3fee70deda29585a143d6e1edae58
+              f37df4e9155a5736b7f5b7afbe8c0eb70dede3fcca2dbf173743bb5f6b9db009
+              b45c694e1bb547f83abb95b81a36b09bc5bdcc47cefb8150b14ae62c051155d5)
+mac_conf_update() {
+  local new h
+  new="$(dirname "$(readlink -f "$0")")/../share/concentra/concentra.conf"
+  [ -f "$new" ] && [ -f "$CONF" ] || return 0
+  cmp -s "$new" "$CONF" && return 0
+  h=$(sha256sum "$CONF" | cut -c1-64)
+  if cmp -s "$CONF" "$CONF_DIST" 2>/dev/null || [[ " ${OLD_DEFAULTS[*]} " == *" $h "* ]]; then
+    cp -f "$new" "$CONF"; cp -f "$new" "$CONF_DIST"
+    logger "concentra: $CONF updated with the new defaults"
+    read_conf   # use the new settings in this run too
+  fi
+  return 0
+}
+
+console_user() { local u; u=$(/usr/bin/stat -f %Su /dev/console 2>/dev/null); [ -n "$u" ] && [ "$u" != root ] && echo "$u"; }
+
+# State of the extension in one Brave profile: ok | missing | disabled | other-folder
+brave_profile_state() {
+  local p="$1" f c result=missing
+  for f in "$p/Secure Preferences" "$p/Preferences"; do
+    [ -f "$f" ] || continue
+    c=$(jq -r --arg id "$EXT_ID" '
+      .extensions.settings[$id] // empty
+      | if ((.disable_reasons // 0) | if type == "array" then length > 0 else . != 0 end) or (.state == 0)
+        then "disabled" else (.path // "") end' "$f" 2>/dev/null) || continue
+    [ -n "$c" ] || continue
+    case "$c" in
+      disabled) result=disabled ;;
+      "$MAC_EXT"|"$MAC_EXT/"|"/private$MAC_EXT"|"/private$MAC_EXT/") echo ok; return ;;
+      *) result=other-folder ;;
+    esac
+  done
+  echo "$result"
+}
+
+# Is the extension fine in every Brave profile of the user? If not, names the profile.
+brave_ext_state() {
+  local home="$1" root p d found=""
+  root="$home/Library/Application Support/BraveSoftware/Brave-Browser"
+  [ -d "$root" ] || { echo "no-brave"; return; }
+  for p in "$root"/Default "$root"/Profile\ *; do
+    [ -f "$p/Preferences" ] || continue
+    found=1
+    d=$(brave_profile_state "$p")
+    [ "$d" = ok ] || { echo "$d $(basename "$p")"; return; }
+  done
+  [ -n "$found" ] && echo ok || echo "missing Default"
+}
+
+notify() {   # shows a notification to the user at the screen
+  local u
+  u=$(console_user) || return 0
+  launchctl asuser "$(id -u "$u")" sudo -u "$u" osascript -e "display notification \"$1\" with title \"concentra\"" >/dev/null 2>&1 || true
+}
+
+# During focus: close Brave if it is open and the extension isn't loaded/enabled in every profile
+brave_guard() {
+  local u home d
+  pgrep -x "$BRAVE_PROCESS" >/dev/null || return 0
+  u=$(console_user) || return 0
+  home=$(dscl . -read "/Users/$u" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
+  [ -n "$home" ] || return 0
+  d=$(brave_ext_state "$home")
+  case "$d" in ok|no-brave) return 0 ;; esac
+  pkill -x "$BRAVE_PROCESS" 2>/dev/null || true
+  logger "concentra: Brave closed (YouTube extension: $d)"
+  notify "Brave was closed: the YouTube extension isn't loaded or enabled. Setup: concentra extension"
+}
+
+write_profile() {
+  cat > "$PROFILE_FILE" <<'MCONF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadType</key><string>Configuration</string>
+  <key>PayloadVersion</key><integer>1</integer>
+  <key>PayloadIdentifier</key><string>com.noarex.concentra.brave</string>
+  <key>PayloadUUID</key><string>6F0E2C4A-3B1D-4E57-9A8C-2D5F7B1E9C30</string>
+  <key>PayloadDisplayName</key><string>concentra: Brave</string>
+  <key>PayloadDescription</key><string>Turns off private windows, Tor windows and guest mode in Brave.</string>
+  <key>PayloadScope</key><string>System</string>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>PayloadType</key><string>com.brave.Browser</string>
+      <key>PayloadVersion</key><integer>1</integer>
+      <key>PayloadIdentifier</key><string>com.noarex.concentra.brave.settings</string>
+      <key>PayloadUUID</key><string>A3C1E7B2-5D4F-4F18-8E6A-7B9C0D2E4F61</string>
+      <key>PayloadDisplayName</key><string>Brave</string>
+      <key>PayloadEnabled</key><true/>
+      <key>IncognitoModeAvailability</key><integer>1</integer>
+      <key>TorDisabled</key><true/>
+      <key>BrowserGuestModeEnabled</key><false/>
+    </dict>
+  </array>
+</dict>
+</plist>
+MCONF
+  chmod 644 "$PROFILE_FILE"
+}
+
+profile_installed() { profiles list -all 2>/dev/null | grep -q "$PROFILE_ID"; }
+
+mac_ext_help() {
+  cat <<TXT
+Load the YouTube extension into Brave (once, outside focus):
+  1. Type this in Brave's address bar: brave://extensions
+  2. Turn on "Developer mode" at the top right.
+  3. Click "Load unpacked", press Cmd+Shift+G in the window that opens and paste this:
+       $MAC_EXT
+     Enter, then "Select".
+  If you have more than one Brave profile, do it in each. Leave Developer mode on.
+  During focus, Brave is closed if the extension isn't loaded and enabled (checked every 30 seconds).
+TXT
+}
+
+mac_profile_help() {
+  cat <<TXT
+Approve the Brave settings profile (turns off private windows, Tor and guest mode):
+  System Settings > General > Device Management (Profiles) > "concentra: Brave" > Install
+  Profile file: $PROFILE_FILE
+TXT
+}
+
+extension_command() {
+  mac || { echo "On Linux the extension is installed automatically by policy."; return; }
+  local u home d
+  mac_ext_help
+  echo
+  u=$(console_user) && home=$(dscl . -read "/Users/$u" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
+  if [ -n "${home:-}" ]; then
+    d=$(brave_ext_state "$home")
+    case "$d" in
+      ok)            echo "Status: the extension is loaded and enabled in every Brave profile." ;;
+      no-brave)      echo "Status: Brave not found." ;;
+      disabled*)     echo "Status: the extension is loaded but disabled (profile ${d#* })." ;;
+      other-folder*) echo "Status: the extension is loaded from another folder (profile ${d#* }). Load it from $MAC_EXT." ;;
+      *)             echo "Status: the extension isn't loaded (profile ${d#* })." ;;
+    esac
+  fi
+}
+
+# ---------- blocks ----------
+flush_dns() { mac && { dscacheutil -flushcache; killall -HUP mDNSResponder; } >/dev/null 2>&1; return 0; }
+
+hosts_add() {
+  local h
+  [ "${#HOST_NAMES[@]}" -gt 0 ] || return 0
+  grep -q '^# concentra-start' "$HOSTS" && return 0
+  {
+    echo "# concentra-start"
+    for h in "${HOST_NAMES[@]}"; do echo "0.0.0.0 $h"; echo ":: $h"; done
+    echo "# concentra-end"
+  } >> "$HOSTS"
+  flush_dns
+}
+
+hosts_remove() {
+  local tmp
+  grep -q '^# concentra-start' "$HOSTS" || return 0
+  tmp=$(mktemp)
+  awk '/^# concentra-start/{s=1} !s{print} /^# concentra-end/{s=0}' "$HOSTS" > "$tmp" && cat "$tmp" > "$HOSTS"
+  rm -f "$tmp"
+  flush_dns
+}
+
+pf_add() {
+  local rules=() ip
+  if is_yes "$BLOCK_TAILSCALE"; then
+    rules+=("block drop out quick inet to 100.64.0.0/10" "block drop out quick inet6 to fd7a:115c:a1e0::/48")
+  fi
+  for ip in "${BLOCKED_IPS[@]}"; do
+    if [[ "$ip" == *:* ]]; then rules+=("block drop out quick inet6 to $ip")
+    else rules+=("block drop out quick inet to $ip"); fi
+  done
+  if [ "${#rules[@]}" -eq 0 ]; then pf_remove; return; fi
+  [ -n "$(pfctl -a "$PF_ANCHOR" -s rules 2>/dev/null)" ] && return
+  # if the main rule set has no com.apple/* anchor, load the system's pf.conf
+  pfctl -s Anchors 2>/dev/null | grep -q 'com.apple' || pfctl -f /etc/pf.conf >/dev/null 2>&1
+  printf '%s\n' "${rules[@]}" | pfctl -a "$PF_ANCHOR" -f - >/dev/null 2>&1
+  pfctl -e >/dev/null 2>&1 || true
+}
+
+pf_remove() {
+  [ -n "$(pfctl -a "$PF_ANCHOR" -s rules 2>/dev/null)" ] && pfctl -a "$PF_ANCHOR" -F rules >/dev/null 2>&1
+  return 0
+}
+
+net_add()    { if mac; then pf_add; else nft_add; fi; }
+net_remove() { if mac; then pf_remove; else nft delete table inet concentra 2>/dev/null || true; fi; }
+
+nft_add() {
+  local ip
+  if ! is_yes "$BLOCK_TAILSCALE" && [ "${#BLOCKED_IPS[@]}" -eq 0 ]; then
+    nft delete table inet concentra 2>/dev/null || true; return
+  fi
+  nft list table inet concentra >/dev/null 2>&1 && return
+  nft add table inet concentra
+  nft add chain inet concentra output '{ type filter hook output priority 0; policy accept; }'
+  is_yes "$BLOCK_TAILSCALE" && nft add rule inet concentra output oifname "tailscale0" drop
+  for ip in "${BLOCKED_IPS[@]}"; do
+    if [[ "$ip" == *:* ]]; then nft add rule inet concentra output ip6 daddr "$ip" drop
+    else nft add rule inet concentra output ip daddr "$ip" drop; fi
+  done
+}
+
+apply_blocks() {
+  local list="" ff="" s d f h
+
+  # Chromium / Brave / Chrome (they notice the change by themselves)
+  for s in "${SITES[@]}"; do list+="\"$s\","; done
+  is_yes "$BLOCK_YT_SUBSCRIPTIONS" && list+="\"$YT_PATH\","
+  list="[${list%,}]"
+  for d in "${CHROMIUM_DIRS[@]}"; do
+    mkdir -p "$d"; f="$d/concentra.json"
+    unlock "$f"
+    # private and Tor windows are off during focus (the extension and hosts don't work there)
+    printf '{ "URLBlocklist": %s, "IncognitoModeAvailability": 1, "TorDisabled": true }\n' "$list" > "$f"
+    lock "$f"
+  done
+
+  # Firefox (takes effect when the browser is reopened)
+  if ! mac; then
+  for s in "${SITES[@]}"; do ff+="\"*://*.$s/*\","; done
+  is_yes "$BLOCK_YT_SUBSCRIPTIONS" && ff+="\"*://*.youtube.com/feed/subscriptions*\","
+  mkdir -p "$FIREFOX_DIR"
+  if [ -f "$FIREFOX_FILE" ] && [ ! -f "$FIREFOX_MARK" ] && [ ! -f "$FIREFOX_BACKUP" ]; then
+    cp "$FIREFOX_FILE" "$FIREFOX_BACKUP"
+  fi
+  unlock "$FIREFOX_FILE"
+  printf '{ "policies": { "WebsiteFilter": { "Block": [%s] }, "DisablePrivateBrowsing": true } }\n' "${ff%,}" > "$FIREFOX_FILE"
+  lock "$FIREFOX_FILE"
+  touch "$FIREFOX_MARK"
+  fi
+
+  # /etc/hosts: works at once in every browser
+  hosts_add
+
+  # If blocking has just started, close the browsers (reopened tabs are blocked)
+  if [ ! -f "$BLOCKING_MARK" ]; then
+    mkdir -p "$DIR"; touch "$BLOCKING_MARK"
+    for h in "${BROWSERS[@]}"; do pkill -ix "$h" 2>/dev/null || true; done
+  fi
+
+  ext_write true
+  for h in "${APPS[@]}"; do pkill -ix "$h" 2>/dev/null || true; done
+  mac && brave_guard
+  net_add
+}
+
+remove_blocks() {
+  local d f
+  rm -f "$BLOCKING_MARK"
+  ext_write false
+  for d in "${CHROMIUM_DIRS[@]}"; do
+    f="$d/concentra.json"; [ -e "$f" ] && delete_file "$f"
+  done
+  # touch the Firefox file only if we wrote it
+  if [ -f "$FIREFOX_MARK" ]; then
+    unlock "$FIREFOX_FILE"
+    if [ -f "$FIREFOX_BACKUP" ]; then mv -f "$FIREFOX_BACKUP" "$FIREFOX_FILE"
+    else rm -f "$FIREFOX_FILE"; fi
+    rm -f "$FIREFOX_MARK"
+  fi
+  hosts_remove
+  net_remove
+}
+
+# ---------- timer and requests ----------
+# On macOS the launchd service always runs (the check is cheap), on Linux only when needed
+timer_on()  { mac || systemctl enable --now "$TIMER" >/dev/null 2>&1 || true; }
+timer_off() { mac || systemctl disable --now "$TIMER" >/dev/null 2>&1 || true; }
+
+process_request() {
+  local kind at days
+  if [ -f "$PAUSE_FILE" ] && ! paused; then delete_file "$PAUSE_FILE"; logger "concentra: plan pause is over"; fi
+  [ -f "$REQUEST_FILE" ] || return 0
+  read -r kind at days < "$REQUEST_FILE"
+  [ "$(now)" -ge "$at" ] || return 0
+  case "$kind" in
+    off)   delete_file "$PLAN_FILE"; delete_file "$PAUSE_FILE"; delete_file "$PLAN_START_FILE" ;;
+    pause) save $(( at + days * 86400 )) "$PAUSE_FILE" ;;
+    week)  save week "$PLAN_FILE" ;;
+  esac
+  delete_file "$REQUEST_FILE"
+  logger "concentra: request applied ($kind)"
+}
+
+describe_request() {
+  local kind at days
+  read -r kind at days < "$REQUEST_FILE"
+  case "$kind" in
+    off)   echo "Pending request: the plan turns off on $(fmt_date "$at")." ;;
+    pause) echo "Pending request: the plan pauses for $days days (from $(fmt_date "$at"), resumes $(fmt_date $(( at + days * 86400 ))))." ;;
+    week)  echo "Pending request: the plan switches to week mode ($(day_names "$WEEK_DAYS")) on $(fmt_date "$at")." ;;
+  esac
+  echo "To withdraw it: concentra plan undo"
+}
+
+create_request() {   # $1=kind $2=days (for pause) $3=description
+  local z
+  if [ -f "$REQUEST_FILE" ]; then echo "There is already a pending request."; describe_request; exit 1; fi
+  z=$(( $(now) + WAIT_DAYS * 86400 ))
+  echo "$3"
+  echo "This request waits $WAIT_DAYS days, and the plan carries on as it is until then ($(fmt_date "$z"))."
+  confirm
+  save "$1 $z ${2:-}" "$REQUEST_FILE"
+  describe_request
+}
+
+check() {
+  mkdir -p "$DIR"
+  mac && { mac_ext_copy; mac_conf_update; }
+  process_request
+  if [ -f "$DAY_FILE" ] && ! day_active && ! day_waiting; then
+    delete_file "$DAY_FILE"; logger "concentra: day program is over"
+  fi
+  if [ -f "$END_FILE" ] && ! oneoff_active; then
+    delete_file "$END_FILE"; logger "concentra: one-off focus is over"
+  fi
+  find "$DIR" -maxdepth 1 -name 'extra-*' ! -name "extra-$(date +%F)" -delete 2>/dev/null
+  if [ -f "$PLAN_START_FILE" ] && ! plan_waiting; then delete_file "$PLAN_START_FILE"; logger "concentra: plan started"; fi
+
+  if active; then
+    if on_break; then remove_blocks; else delete_file "$BREAK_FILE"; apply_blocks; fi
+  else
+    delete_file "$BREAK_FILE"
+    remove_blocks
+    [ -n "$(plan_mode)" ] || [ -f "$DAY_FILE" ] || timer_off
+  fi
+}
+
+# ---------- setup / removal (called by the package scripts) ----------
+import_manual_install() {
+  local f u ip
+  # Before the packages there was a manual install: /usr/local/bin/odak + /var/lib/odak
+  if [ -d /var/lib/odak ] && [ ! -e "$PLAN_FILE" ] && [ ! -e "$END_FILE" ]; then
+    echo "concentra: moving the state of the old install, /var/lib/odak -> $DIR"
+    mkdir -p "$DIR"
+    for f in /var/lib/odak/*; do [ -e "$f" ] || continue; unlock "$f"; cp -a "$f" "$DIR/"; lock "$DIR/$(basename "$f")"; done
+    for f in /var/lib/odak/*; do [ -e "$f" ] && delete_file "$f"; done
+    rmdir /var/lib/odak 2>/dev/null || true
+    rm -f "$FORMAT_FILE"; migrate
+  fi
+  if [ -f /usr/local/bin/odak ] && grep -q "EKLENTI_ID=\"$EXT_ID\"" /usr/local/bin/odak; then
+    ip=$(sed -n 's/^HOST_IP="\([^"]*\)".*/\1/p' /usr/local/bin/odak)
+    if [ -n "$ip" ] && [ ! -f "$CONF_DIR/eski-kurulum.conf" ] && [ ! -f "$CONF_DIR/old-install.conf" ]; then
+      mkdir -p "$CONF_DIR"
+      printf '%s\n' "# Carried over automatically from the old manual install" "BLOCK_TAILSCALE=yes" "BLOCKED_IPS=($ip)" \
+        "APPS+=(moonlight)" > "$CONF_DIR/old-install.conf"
+      echo "concentra: old settings written to $CONF_DIR/old-install.conf"
+    fi
+    rm -f /usr/local/bin/odak
+    echo "concentra: removed the old /usr/local/bin/odak"
+  fi
+  [ -f /usr/local/share/odak/odak-yt.crx ] && rm -rf /usr/local/share/odak
+  for u in /etc/systemd/system/odak-kontrol.timer /etc/systemd/system/odak-kontrol.service; do
+    if [ -f "$u" ] && grep -q 'odak' "$u"; then
+      systemctl disable --now odak-kontrol.timer >/dev/null 2>&1 || true
+      rm -f "$u"
+    fi
+  done
+  systemctl daemon-reload 2>/dev/null || true
+}
+
+mac_setup() {
+  local bin sample
+  bin="$(cd "$(dirname "$0")" && pwd)/concentra"
+  mkdir -p "$DIR" "$CONF_DIR"
+  sample="$(dirname "$(readlink -f "$0")")/../share/concentra/concentra.conf"
+  if [ ! -f "$CONF" ] && [ -f "$sample" ]; then
+    cp "$sample" "$CONF"; cp "$sample" "$CONF_DIST"; echo "concentra: created $CONF"
+  fi
+  cat > "$LAUNCHD_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LAUNCHD_LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>$bin</string><string>--check</string></array>
+  <key>StartInterval</key><integer>30</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardErrorPath</key><string>/var/log/concentra.log</string>
+</dict>
+</plist>
+PLIST
+  chown root:wheel "$LAUNCHD_PLIST"; chmod 644 "$LAUNCHD_PLIST"
+  launchctl bootout "system/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+  launchctl bootstrap system "$LAUNCHD_PLIST"
+  echo "concentra: check service installed, runs every 30 seconds ($LAUNCHD_LABEL)"
+
+  mac_ext_copy
+  write_profile
+  echo
+  if profile_installed; then
+    echo "concentra: the Brave settings profile is already installed."
+  else
+    local u; u=$(console_user) && launchctl asuser "$(id -u "$u")" sudo -u "$u" open "$PROFILE_FILE" >/dev/null 2>&1
+    mac_profile_help
+  fi
+  echo
+  mac_ext_help
+}
+
+setup() {
+  if mac; then mac_setup; else import_manual_install; fi
+  read_conf   # the import may have written a new settings file
+  prepare_channels
+  if [ -n "$(plan_mode)" ] || [ -f "$END_FILE" ] || [ -f "$DAY_FILE" ]; then timer_on; fi
+  mac || { systemctl is-active -q "$TIMER" && systemctl restart "$TIMER"; } 2>/dev/null || true
+  check
+}
+
+# While the package is being removed (pacman pre_remove) or from uninstall: removes blocks and services
+remove_all() {
+  local d
+  remove_blocks
+  for d in "${CHROMIUM_DIRS[@]}"; do delete_file "$d/concentra-extension.json"; done
+  if mac; then
+    launchctl bootout "system/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+    rm -f "$LAUNCHD_PLIST"
+    profiles remove -identifier "$PROFILE_ID" >/dev/null 2>&1 \
+      || echo "concentra: remove the Brave profile by hand: System Settings > General > Device Management"
+  else
+    systemctl disable --now "$TIMER" >/dev/null 2>&1 || true
+  fi
+  # unlock the state files (they no longer protect anything, so they can be deleted by hand)
+  if [ -d "$DIR" ]; then
+    if mac; then chflags -R noschg "$DIR" 2>/dev/null; else chattr -R -i "$DIR" 2>/dev/null; fi
+  fi
+  echo "concentra: blocks, browser policies and the check service were removed."
+  return 0
+}
+
+user_home() {
+  local u="${SUDO_USER:-}"
+  [ -n "$u" ] && [ "$u" != root ] || return 1
+  if mac; then dscl . -read "/Users/$u" NFSHomeDirectory 2>/dev/null | awk '{print $2}'
+  else getent passwd "$u" | cut -d: -f6; fi
+}
+
+# concentra uninstall: puts the system back to how it was before concentra (package included)
+uninstall() {
+  local home backup d files=()
+  if oneoff_active; then
+    echo "Focus is running (ends $(fmt_time "$(cat "$END_FILE")")). Wait for it to end before uninstalling."; exit 1
+  fi
+  if [ -n "$(plan_mode)" ]; then
+    echo "A plan is on: $(plan_name "$(plan_mode)"). Turn it off first: concentra plan off (waits $WAIT_DAYS days)."; exit 1
+  fi
+  if [ -f "$DAY_FILE" ]; then
+    echo "There is a day program ($(day_range)). Wait for it to end before uninstalling."; exit 1
+  fi
+  home=$(user_home) || home=""
+  backup="${home:-/root}/concentra-settings-$(date +%F).tar.gz"
+  cat <<TXT
+concentra will be removed completely:
+  - all blocks, browser policies and the YouTube extension policy
+  - the check service$(mac && echo " and the Brave settings profile")
+  - the state folder ($DIR) and the settings ($CONF, $CONF_DIR)
+    Your settings are backed up first: $backup
+  - the concentra package ($(mac && echo "brew uninstall" || echo "pacman -R"))
+TXT
+  confirm
+
+  remove_all
+  # back up the settings, then delete them
+  if [ -f "$CONF" ] || [ -n "$(ls -A "$CONF_DIR" 2>/dev/null)" ]; then
+    [ -f "$CONF" ] && files+=(concentra.conf)
+    [ -d "$CONF_DIR" ] && files+=(concentra.d)
+    tar czf "$backup" -C /etc "${files[@]}" 2>/dev/null \
+      && { [ -n "$home" ] && chown "$SUDO_USER" "$backup"; echo "concentra: settings backed up: $backup"; }
+  fi
+  rm -rf "$CONF" "$CONF.pacsave" "$CONF.pacnew" "$CONF_DIR"
+  rm -rf "$DIR"
+  # remove empty policy folders concentra created (left alone if anything else is inside)
+  for d in "${CHROMIUM_DIRS[@]}" "$FIREFOX_DIR"; do
+    [ -d "$d" ] && rmdir -p --ignore-fail-on-non-empty "$d" 2>/dev/null
+  done
+  mac && rm -f /var/log/concentra.log
+  echo "concentra: state and settings deleted."
+
+  if mac; then
+    cat <<TXT
+
+Left for you to do in Brave:
+  - Remove "Concentra YouTube" in brave://extensions.
+  - Turn Developer mode off if you like.
+TXT
+    if [ -n "${SUDO_USER:-}" ] && command -v brew >/dev/null; then
+      sudo -u "$SUDO_USER" -H brew uninstall concentra >/dev/null 2>&1 \
+        && sudo -u "$SUDO_USER" -H brew untap noarex/concentra >/dev/null 2>&1
+      echo "concentra: Homebrew package removed."
+    else
+      echo "Last step: brew uninstall concentra && brew untap noarex/concentra"
+    fi
+  else
+    echo "concentra: the YouTube extension in Brave goes away by itself now that the policy is gone."
+    if pacman -Q concentra >/dev/null 2>&1; then
+      echo "concentra: removing the package..."
+      exec pacman -R --noconfirm concentra
+    fi
+  fi
+  exit 0
+}
+
+# ---------- commands ----------
+usage() {
+  cat <<TXT
+concentra $VERSION - focus mode (also: odak, focus)
+
+  concentra 2 | 1.5 | 45m            one-off focus (24 hours at most)
+  concentra week                     automatic focus $(day_names "$WEEK_DAYS"), $PLAN_START-$PLAN_END
+  concentra full                     automatic focus $(day_names "$FULL_DAYS"), $PLAN_START-$PLAN_END
+  concentra full 3d | week tomorrow  starts the plan on a later date (30 days at most)
+  concentra day | day tomorrow       program for a single day, $PLAN_START-$PLAN_END (tomorrow if today's is over)
+  concentra plan off                 turns the plan off after $WAIT_DAYS days
+  concentra plan pause <days>        pauses the plan for <days> days (1-$PAUSE_MAX_DAYS) after $WAIT_DAYS days, then it resumes
+  concentra plan undo                withdraws the pending request
+  concentra plan resume              ends the pause now
+  concentra break                    $BREAK_MIN min break (added to the end time)
+  concentra channel                  YouTube allowlist
+  concentra channel add|remove @name changes the list (only outside focus)
+  concentra extension                setup and status of the YouTube extension (macOS)
+  concentra status                   status
+  concentra uninstall                removes concentra completely (when no focus or plan is on)
+  concentra version
+
+Settings: $CONF and $CONF_DIR/*.conf
+TXT
+}
+
+status() {
+  local mode left
+  if oneoff_active; then
+    left=$(( $(cat "$END_FILE") - $(now) ))
+    printf "One-off focus: %d h %d min left (ends %s)\n" \
+      $((left / 3600)) $((left % 3600 / 60)) "$(fmt_time "$(cat "$END_FILE")")"
+  fi
+  mode=$(plan_mode)
+  if [ -n "$mode" ]; then
+    echo "Plan: $(plan_name "$mode"), $PLAN_START-$PLAN_END"
+    plan_waiting && echo "The plan starts on $(fmt_day "$(cat "$PLAN_START_FILE")") (first block at $PLAN_START). To start it now: concentra $mode"
+    plan_active && echo "The plan is active now. Ends today at $(fmt_time "$(plan_end_today)")"
+    paused && echo "The plan is paused and resumes by itself on $(fmt_date "$(cat "$PAUSE_FILE")"). To resume now: concentra plan resume"
+  fi
+  day_active && echo "Day program running: $(day_range)"
+  day_waiting && echo "Day program: $(day_range)"
+  [ -f "$REQUEST_FILE" ] && describe_request
+  on_break && echo "You're on a break until $(fmt_time "$(cat "$BREAK_FILE")")"
+  active || echo "Nothing is blocked right now."
+  if mac && [ -d "$HOME/Library/Application Support/BraveSoftware" ]; then
+    [ "$(brave_ext_state "$HOME")" = ok ] \
+      || echo "Warning: the YouTube extension isn't loaded/enabled in Brave, so Brave is closed during focus. Setup: concentra extension"
+  fi
+  return 0
+}
+
+take_break() {
+  local m extra=0
+  active || { echo "Focus is off, no need for a break."; exit 0; }
+  on_break && { echo "You're already on a break until $(fmt_time "$(cat "$BREAK_FILE")")"; exit 0; }
+
+  m=$(( $(now) + BREAK_SEC ))
+  if oneoff_active; then
+    save $(( $(cat "$END_FILE") + BREAK_SEC )) "$END_FILE"
+    echo "The one-off focus now ends at $(fmt_time "$(cat "$END_FILE")")"
+  fi
+  if day_active; then
+    local b e; read -r b e < "$DAY_FILE"
+    save "$b $(( e + BREAK_SEC ))" "$DAY_FILE"
+    echo "The day program now ends at $(fmt_time $(( e + BREAK_SEC )))"
+  fi
+  if plan_active; then
+    [ -f "$(extra_file)" ] && extra=$(cat "$(extra_file)")
+    save $(( extra + BREAK_SEC )) "$(extra_file)"
+    echo "The plan now ends today at $(fmt_time "$(plan_end_today)")"
+  fi
+  save "$m" "$BREAK_FILE"
+  remove_blocks
+  echo "A $BREAK_MIN-minute break has started. It ends at $(fmt_time "$m")"
+}
+
+day_range() { local b e; read -r b e < "$DAY_FILE"; echo "$(fmt_day "$b") $(fmt_time "$b")-$(fmt_time "$e")"; }
+
+# concentra day [tomorrow]: a PLAN_START-PLAN_END program for one day. Set for tomorrow if today's hours are over.
+day_program() {
+  local b e n
+  n=$(now)
+  if [ "${1:-}" = tomorrow ]; then
+    b=$(date -d "tomorrow $PLAN_START" +%s); e=$(date -d "tomorrow $PLAN_END" +%s)
+  elif [ -n "${1:-}" ]; then
+    echo "Usage: concentra day | concentra day tomorrow"; exit 1
+  else
+    b=$(date -d "today $PLAN_START" +%s); e=$(date -d "today $PLAN_END" +%s)
+    if [ "$n" -ge "$e" ]; then
+      b=$(date -d "tomorrow $PLAN_START" +%s); e=$(date -d "tomorrow $PLAN_END" +%s)
+    fi
+  fi
+  [ "$b" -lt "$n" ] && b=$n                       # inside the hours: start right away
+  if [ -f "$DAY_FILE" ] && { day_active || day_waiting; }; then
+    echo "There is already a day program: $(day_range)"; exit 0
+  fi
+  if [ "$b" -le "$n" ]; then
+    echo "The day program starts now and ends at $(fmt_time "$e"). Blocked until then:"
+  else
+    echo "Day program: $(fmt_day "$b") $(fmt_time "$b")-$(fmt_time "$e"). Blocked during these hours:"
+  fi
+  block_list
+  echo "It can't be undone before it ends. For a break: concentra break"
+  confirm
+
+  save "$b $e" "$DAY_FILE"
+  timer_on
+  check
+  echo "Day program set."; status
+}
+
+start() {
+  local sec new
+  local bad="Give a valid duration (24 hours at most). Example: concentra 2 | concentra 1.5 | concentra 45m"
+  # plain numbers only: 3 | 1.5 | 45m  (nan, inf, 0x10, 1e9 etc. are rejected; dk = min in 1.x)
+  [[ "$1" =~ ^[0-9]{1,4}([.][0-9]{1,3})?(m|min|dk)?$ ]] || { echo "$bad. Commands: concentra help"; exit 1; }
+  case "$1" in
+    *[mnk]) sec=$(awk -v m="${1%%[md]*}" 'BEGIN { if (m+0 <= 0 || m+0 > 1440) exit 1; printf "%d", m*60 }') ;;
+    *)      sec=$(awk -v h="$1"           'BEGIN { if (h+0 <= 0 || h+0 > 24)   exit 1; printf "%d", h*3600 }') ;;
+  esac || { echo "$bad"; exit 1; }
+
+  new=$(( $(now) + sec ))
+  if oneoff_active && [ "$(cat "$END_FILE")" -ge "$new" ]; then
+    echo "There is already a longer focus running."; status; exit 0
+  fi
+
+  echo "Ends at $(fmt_time "$new"). Blocked until then:"
+  block_list
+  echo "It can't be undone before the time is up, not even by restarting. For a break: concentra break"
+  confirm
+
+  save "$new" "$END_FILE"
+  timer_on
+  check
+  echo "Focus mode started."
+}
+
+set_plan() {
+  local new="$1" delay="${2:-}" old days start=""
+  old=$(plan_mode)
+
+  # Later start: concentra full 3d | concentra week tomorrow
+  if [ -n "$delay" ]; then
+    [ "$delay" = tomorrow ] && delay=1
+    if ! [[ "$delay" =~ ^([0-9]{1,2})(d|g|gun)?$ ]] || [ "$((10#${BASH_REMATCH[1]}))" -lt 1 ] || [ "$((10#${BASH_REMATCH[1]}))" -gt 30 ]; then
+      echo "The number of days must be 1-30. Example: concentra $new 3d (starts in 3 days) | concentra $new tomorrow"; exit 1
+    fi
+    days=$((10#${BASH_REMATCH[1]}))
+    if [ -n "$old" ]; then
+      echo "A plan is already on: $(plan_name "$old"). A later start can only be set when there is no plan."; exit 1
+    fi
+    start=$(date -d "today +$days days 00:00" +%s)
+  fi
+
+  if [ "$old" = "$new" ]; then
+    if plan_waiting; then
+      echo "The plan was going to start on $(fmt_day "$(cat "$PLAN_START_FILE")"), now it will start right away."
+      confirm
+      delete_file "$PLAN_START_FILE"; check
+      echo "Plan started."; status; exit 0
+    fi
+    echo "This plan is already on."
+    paused && echo "The plan is paused. To resume it now: concentra plan resume"
+    exit 0
+  fi
+  if [ "$old" = full ] && [ "$new" = week ]; then
+    no_loosening_before_start
+    create_request week "" "The plan will be loosened from full to week mode ($(day_names "$WEEK_DAYS"))."
+    exit 0
+  fi
+
+  if [ -n "$start" ]; then
+    echo "Automatic plan: $(plan_name "$new"), from $(fmt_day "$start"). Blocked $PLAN_START-$PLAN_END:"
+  else
+    echo "Automatic plan: $(plan_name "$new"). Blocked $PLAN_START-$PLAN_END:"
+  fi
+  block_list
+  echo "Turning it off or loosening it takes a $WAIT_DAYS-day wait."
+  confirm
+
+  if [ -n "$start" ]; then save "$start" "$PLAN_START_FILE"; else delete_file "$PLAN_START_FILE"; fi
+  save "$new" "$PLAN_FILE"
+  timer_on
+  check
+  echo "Plan set."; status
+}
+
+plan_off() {
+  [ -n "$(plan_mode)" ] || { echo "No plan is on."; exit 0; }
+  no_loosening_before_start
+  create_request off "" "The automatic plan will be turned off completely."
+}
+
+plan_pause() {
+  local days="${1:-}"
+  [ -n "$(plan_mode)" ] || { echo "No plan is on."; exit 0; }
+  no_loosening_before_start
+  [[ "$days" =~ ^[0-9]{1,2}$ ]] && [ "$days" -ge 1 ] && [ "$days" -le "$PAUSE_MAX_DAYS" ] \
+    || { echo "The number of days must be 1-$PAUSE_MAX_DAYS. Example: concentra plan pause 7"; exit 1; }
+  paused && { echo "The plan is already paused."; status; exit 0; }
+  create_request pause "$days" "The plan will pause for $days days, then resume by itself."
+}
+
+plan_undo() {
+  [ -f "$REQUEST_FILE" ] || { echo "There is no pending request."; exit 0; }
+  delete_file "$REQUEST_FILE"
+  echo "Request withdrawn, the plan carries on as it was."
+}
+
+plan_resume() {
+  paused || { echo "The plan isn't paused."; exit 0; }
+  delete_file "$PAUSE_FILE"
+  check
+  echo "The plan has resumed."; status
+}
+
+# First run as root after an update from 1.x: carry the state over and put the blocks back at once
+if [ "$EUID" -eq 0 ] && migrate; then
+  case "${1:-}" in --check|--setup|--remove) ;; *) check ;; esac
+fi
+
+case "${1:-}" in
+  --check)         check ;;
+  --setup)         setup ;;
+  --remove)        remove_all ;;
+  uninstall)       uninstall ;;
+  channel)         channel "${2:-}" "${3:-}" ;;
+  extension)       extension_command ;;
+  break)           take_break ;;
+  week|full)       set_plan "$1" "${2:-}" ;;
+  day)             day_program "${2:-}" ;;
+  plan)
+    case "${2:-}" in
+      off)    plan_off ;;
+      pause)  plan_pause "${3:-}" ;;
+      undo)   plan_undo ;;
+      resume) plan_resume ;;
+      *)      status ;;
+    esac ;;
+  status|"")       status ;;
+  help|-h|--help)  usage ;;
+  version|--version) echo "concentra $VERSION" ;;
+  *)               start "$1" ;;
+esac
