@@ -2,8 +2,8 @@ class Concentra < Formula
   desc "Scheduled focus mode that blocks sites and apps during set hours"
   homepage "https://github.com/Noarex/concentra"
   url "https://github.com/Noarex/concentra.git",
-      revision: "b6e57f7f610fefae0b7f1e2bb29896a12b2ee1f4"
-  version "1.7.1"
+      revision: "23bd7afe9078f4bbe7e31501c72dcb956a3bc803"
+  version "2.0.0"
   license "MIT"
 
   depends_on "bash"

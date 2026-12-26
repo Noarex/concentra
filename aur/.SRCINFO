@@ -1,6 +1,6 @@
 pkgbase = concentra
 	pkgdesc = Scheduled focus mode: blocks sites, apps and YouTube (with a channel allowlist)
-	pkgver = 1.7.1
+	pkgver = 2.0.0
 	pkgrel = 1
 	url = https://github.com/Noarex/concentra
 	install = concentra.install
@@ -21,7 +21,7 @@ pkgbase = concentra
 	optdepends = chromium: YouTube channel allowlist extension
 	optdepends = firefox: site blocks (no YouTube extension)
 	backup = etc/concentra.conf
-	source = concentra::git+https://github.com/Noarex/concentra.git#commit=b6e57f7f610fefae0b7f1e2bb29896a12b2ee1f4
+	source = concentra::git+https://github.com/Noarex/concentra.git#commit=23bd7afe9078f4bbe7e31501c72dcb956a3bc803
 	sha256sums = SKIP
 
 pkgname = concentra

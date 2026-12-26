@@ -1,6 +1,6 @@
 # Maintainer: Noarex <https://github.com/Noarex>
 pkgname=concentra
-pkgver=1.7.1
+pkgver=2.0.0
 pkgrel=1
 pkgdesc="Scheduled focus mode: blocks sites, apps and YouTube (with a channel allowlist)"
 arch=('any')
@@ -13,7 +13,7 @@ optdepends=('brave-bin: YouTube channel allowlist extension'
             'firefox: site blocks (no YouTube extension)')
 backup=('etc/concentra.conf')
 install=concentra.install
-_commit=b6e57f7f610fefae0b7f1e2bb29896a12b2ee1f4   # the code of this version
+_commit=23bd7afe9078f4bbe7e31501c72dcb956a3bc803   # the code of this version
 source=("$pkgname::git+https://github.com/Noarex/concentra.git#commit=$_commit")
 sha256sums=('SKIP')
 
