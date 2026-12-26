@@ -6,7 +6,7 @@
 # "odak" and "focus" are aliases of this command.
 
 set -uo pipefail
-VERSION="1.7.1"
+VERSION="2.0.0"
 
 SYSTEM=$(uname -s)
 mac() { [ "$SYSTEM" = Darwin ]; }
